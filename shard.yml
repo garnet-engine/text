@@ -5,4 +5,5 @@ license: MIT
 description: Neutral glyph runs and text primitives over Garnet vector paths
 dependencies:
   garnet-vector:
-    path: ../vector
+    github: garnet-engine/vector
+    branch: main
