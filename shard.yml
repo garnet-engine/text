@@ -1,0 +1,8 @@
+name: garnet-text
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+description: Neutral glyph runs and text primitives over Garnet vector paths
+dependencies:
+  garnet-vector:
+    path: ../vector
