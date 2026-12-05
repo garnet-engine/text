@@ -151,8 +151,13 @@ describe Garnet::Text::MsdfAtlas do
     median_u8(sr, sg, sb).should be > 220
     sa.should be > 220
 
-    # Drawing helper records cleanly.
+    # Drawing helper and polymorphic Graphics::Primitive dispatch work cleanly.
     drawing = run.msdf_drawing(atlas, Garnet::Color::WHITE)
     drawing.size.should eq(1)
+    prim : Garnet::Graphics::Primitive = run.msdf_primitive(atlas, Garnet::Color::WHITE)
+    collected = [] of Garnet::Graphics::Draw
+    prim.each_draw { |item| collected << item }
+    collected.size.should eq(1)
+    collected.first.mesh.vertex_count.should eq(16)
   end
 end

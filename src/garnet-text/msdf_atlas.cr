@@ -246,10 +246,10 @@ module Garnet::Text
       )
       end
 
-      def each_draw(& : Graphics::Draw ->)
+      def each_draw(&block : Graphics::Draw ->)
         if built = @atlas.draw(@run, @color, outline_width: @outline_width, outline_color: @outline_color,
              shadow_offset: @shadow_offset, shadow_color: @shadow_color, shadow_softness: @shadow_softness)
-          yield built
+          block.call(built)
         end
       end
     end
