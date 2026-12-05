@@ -17,4 +17,15 @@ recorder.draw(run.drawing(Garnet::Color::WHITE))
 
 `primitive(paint)` and `drawing(paint)` accept solid, gradient and image-pattern paints. Paint coordinates span the whole run in pixels. Glyph outlines lower to ordinary meshes, so masks, clips, scene placement, viewports, effects and group blending use the existing graphics pipeline. No font-specific renderer hooks or CPU raster images are involved. Outlines are retained per run; tessellation and GPU caching retain their existing graphics behavior.
 
+### MSDF / MTSDF Glyph Atlas (`MsdfAtlas`)
+
+For dense UI/HUD text or resolution-independent world-space typography, `Garnet::Text::MsdfAtlas` generates pure-Crystal Multi-channel + True Signed Distance Field (MTSDF) RGBA8 glyph atlases directly from any `Font` provider's `Vector::Path` outlines (`R`/`G`/`B` edge-colored pseudo-distance preserving sharp corners, `A` true signed distance for smooth outlines and drop shadows) and batches an entire `GlyphRun` into one `Graphics::Draw` using `Graphics::MsdfTextEffect`:
+
+```crystal
+atlas = Garnet::Text::MsdfAtlas.new(font, glyph_size: 32, px_range: 4_f32)
+run = font.shape("Hello Garnet", 48_f32)
+recorder.draw(run.msdf_drawing(atlas, Garnet::Color::WHITE,
+  outline_width: 0.08_f32, outline_color: Garnet::Color::BLACK))
+```
+
 This is the independently useful glyph-run layer. The optional [paragraph layout shard](../text-layout/README.md) adds bidi, script itemization, fallback, Unicode wrapping, line metrics, and bidirectional caret mapping without changing this core. Editable selection/IME, color/bitmap glyphs, and hinted glyph rasterization remain separate work. The [HarfBuzz adapter](../text-harfbuzz/README.md) is the first provider.

@@ -163,3 +163,5 @@ module Garnet::Text
     end
   end
 end
+
+require "./garnet-text/msdf_atlas"
