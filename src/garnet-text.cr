@@ -136,17 +136,30 @@ module Garnet::Text
     end
 
     private def place(paint, tolerance : Float64, &block : Graphics::Draw ->)
-      @glyphs.each do |g|
-        Vector::Shape.new(@paths[g.id], paint).each_draw(tolerance/size) do |draw|
-          positions = draw.mesh.positions.to_a
-          positions.each_slice(2).with_index do |point, i|
-            positions[2*i] = point[0]*size + g.x
-            positions[2*i + 1] = point[1]*size + g.y
+      positions = [] of Float32
+      indices = [] of UInt32
+      material : Graphics::Material? = nil
+      @glyphs.each do |glyph|
+        Vector::Shape.new(@paths[glyph.id], paint).each_draw(tolerance / size) do |draw|
+          material ||= draw.material
+          base = (positions.size // 2).to_u32
+          glyph_positions = draw.mesh.positions.to_a
+          idx = 0
+          while idx + 1 < glyph_positions.size
+            positions << glyph_positions[idx] * size + glyph.x
+            positions << glyph_positions[idx + 1] * size + glyph.y
+            idx += 2
           end
-          draw.mesh = draw.mesh.with_positions(Graphics::Stream(Float32).new(positions))
-          block.call(draw)
+          draw.mesh.indices.to_a.each { |vertex_index| indices << (base + vertex_index) }
         end
       end
+      mat = material
+      return if indices.empty? || mat.nil?
+      mesh = Graphics::Mesh.new(
+        Graphics::Stream(Float32).new(positions),
+        Graphics::Stream(Float32).new(Array(Float32).new(positions.size, 0_f32)),
+        Graphics::Stream(UInt32).new(indices))
+      block.call(Graphics::Draw.new(mesh, mat))
     end
 
     private class RunPrimitive < Graphics::Primitive
