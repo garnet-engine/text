@@ -66,8 +66,13 @@ module Garnet::Text
     @shelf_x = 0
     @shelf_y = 0
     @shelf_height = 0
-    @texture : Graphics::Texture? = nil
+    @stream : Graphics::StreamingTexture? = nil
     @dirty = true
+    getter atlas_generation : UInt64 = 0_u64
+
+    protected def dirty? : Bool
+      @dirty
+    end
 
     def initialize(
       @font : Font,
@@ -120,13 +125,21 @@ module Garnet::Text
       Graphics::Image.new(@atlas_width, @atlas_height, @pixels.dup, color_space: Graphics::ColorSpace::Linear)
     end
 
-    # GPU texture for this atlas, rebuilt lazily when new glyphs are packed.
+    # GPU texture for this atlas, backed by a single persistent `StreamingTexture`
+    # updated in place when new glyphs are packed so cached drawings never pin
+    # stale full-atlas copies in RAM or VRAM.
     def texture : Graphics::Texture
-      if @dirty || @texture.nil?
-        @texture = Graphics::Texture.new(image)
+      stream = @stream
+      if stream.nil? || stream.width != @atlas_width || stream.height != @atlas_height
+        stream = Graphics::StreamingTexture.new(@atlas_width, @atlas_height, color_space: Graphics::ColorSpace::Linear)
+        @stream = stream
+        @dirty = true
+      end
+      if @dirty
+        stream.update(@pixels)
         @dirty = false
       end
-      @texture || Graphics::Texture.new(image)
+      stream.texture
     end
 
     # Builds a single batched `Graphics::Draw` for all visible glyphs in *run*
@@ -198,7 +211,7 @@ module Garnet::Text
         tint: color,
         effect: effect
       )
-      Graphics::Draw.new(mesh, material)
+      Graphics::Draw.new(mesh, material, transient: true)
     end
 
     # Returns a `Graphics::Primitive` rendering *run* through this MSDF atlas.
@@ -234,6 +247,10 @@ module Garnet::Text
     end
 
     private class MsdfRunPrimitive < Graphics::Primitive
+      @cached_gen : UInt64 = UInt64::MAX
+      @cached_draw : Graphics::Draw? = nil
+      @cached_built : Bool = false
+
       def initialize(
         @atlas : MsdfAtlas,
         @run : GlyphRun,
@@ -247,8 +264,16 @@ module Garnet::Text
       end
 
       def each_draw(&block : Graphics::Draw ->)
-        if built = @atlas.draw(@run, @color, outline_width: @outline_width, outline_color: @outline_color,
-             shadow_offset: @shadow_offset, shadow_color: @shadow_color, shadow_softness: @shadow_softness)
+        if !@cached_built || @cached_gen != @atlas.atlas_generation
+          @cached_draw = @atlas.draw(@run, @color, outline_width: @outline_width, outline_color: @outline_color,
+            shadow_offset: @shadow_offset, shadow_color: @shadow_color, shadow_softness: @shadow_softness)
+          @cached_gen = @atlas.atlas_generation
+          @cached_built = true
+        elsif @atlas.dirty?
+          # Flush newly baked glyphs from other runs into the shared StreamingTexture.
+          @atlas.texture
+        end
+        if built = @cached_draw
           block.call(built)
         end
       end
@@ -296,9 +321,13 @@ module Garnet::Text
       cleaned = [] of Array(Vector::Point)
       path.contours(0.0025).each do |pts|
         loop_pts = dedupe_contour(pts)
-        cleaned << loop_pts if loop_pts.size >= 3
+        cleaned << loop_pts if loop_pts.size >= 3 && signed_area(loop_pts).abs > 1e-10
       end
       return cleaned if cleaned.empty?
+      if has_contour_intersections?(cleaned)
+        resolved = resolve_non_zero_contours(cleaned)
+        return resolved unless resolved.empty?
+      end
       normalize_winding(cleaned)
     end
 
@@ -315,6 +344,359 @@ module Garnet::Text
 
     private def same_point?(first : Vector::Point, second : Vector::Point) : Bool
       (first[0] - second[0]).abs <= 1e-7 && (first[1] - second[1]).abs <= 1e-7
+    end
+
+    private struct RawEdge
+      getter contour : Int32
+      getter index : Int32
+      getter ax : Float64, ay : Float64, bx : Float64, by : Float64
+      getter min_x : Float64, min_y : Float64, max_x : Float64, max_y : Float64
+
+      def initialize(@contour : Int32, @index : Int32, @ax : Float64, @ay : Float64, @bx : Float64, @by : Float64)
+        @min_x = @ax < @bx ? @ax : @bx
+        @max_x = @ax > @bx ? @ax : @bx
+        @min_y = @ay < @by ? @ay : @by
+        @max_y = @ay > @by ? @ay : @by
+      end
+    end
+
+    private struct UniqueSubEdge
+      getter u : Int32, v : Int32
+      getter ax : Float64, ay : Float64, bx : Float64, by : Float64
+      getter mx : Float64, my : Float64, dx : Float64, dy : Float64, length : Float64
+
+      def initialize(@u : Int32, @v : Int32, @ax : Float64, @ay : Float64, @bx : Float64, @by : Float64,
+                     @dx : Float64, @dy : Float64, @length : Float64)
+        @mx = (@ax + @bx) * 0.5
+        @my = (@ay + @by) * 0.5
+      end
+    end
+
+    private def collect_raw_edges(contours : Array(Array(Vector::Point))) : Array(RawEdge)
+      edges = [] of RawEdge
+      contours.each_with_index do |contour, contour_index|
+        n = contour.size
+        n.times do |i|
+          a = contour[i]
+          b = contour[(i + 1) % n]
+          dx = b[0] - a[0]
+          dy = b[1] - a[1]
+          next if dx * dx + dy * dy <= 1e-18
+          edges << RawEdge.new(contour_index, i, a[0], a[1], b[0], b[1])
+        end
+      end
+      edges
+    end
+
+    # Detects whether any two non-adjacent segments intersect or overlap
+    # (either between different contours or via self-intersection within one contour).
+    private def has_contour_intersections?(contours : Array(Array(Vector::Point))) : Bool
+      edges = collect_raw_edges(contours)
+      counts = contours.map(&.size)
+      each_edge_pair(edges) do |i, j|
+        first, second = edges[i], edges[j]
+        adjacent = first.contour == second.contour && begin
+          count = counts[first.contour]
+          (first.index + 1) % count == second.index || (second.index + 1) % count == first.index
+        end
+        return true if intersecting_edges?(first, second, adjacent)
+      end
+      false
+    end
+
+    private def each_edge_pair(edges : Array(RawEdge), & : Int32, Int32 ->) : Nil
+      eps = 1e-7
+      edges.each_with_index do |first, i|
+        ((i + 1)...edges.size).each do |j|
+          second = edges[j]
+          next if first.max_x < second.min_x - eps || second.max_x < first.min_x - eps ||
+                  first.max_y < second.min_y - eps || second.max_y < first.min_y - eps
+          yield i, j
+        end
+      end
+    end
+
+    private def on_segment?(position : Float64, eps : Float64) : Bool
+      position >= -eps && position <= 1.0 + eps
+    end
+
+    private def intersecting_edges?(si : RawEdge, sj : RawEdge, adjacent : Bool) : Bool
+      eps = 1e-7
+      dix = si.bx - si.ax
+      diy = si.by - si.ay
+      djx = sj.bx - sj.ax
+      djy = sj.by - sj.ay
+      denom = dix * djy - diy * djx
+      rx = sj.ax - si.ax
+      ry = sj.ay - si.ay
+
+      if denom.abs > 1e-12
+        return false if adjacent
+        t = (rx * djy - ry * djx) / denom
+        u = (rx * diy - ry * dix) / denom
+        return on_segment?(t, eps) && on_segment?(u, eps)
+      end
+      collinear_overlap?(si, sj, adjacent, eps)
+    end
+
+    private def collinear_overlap?(si : RawEdge, sj : RawEdge, adjacent : Bool, eps : Float64) : Bool
+      dix = si.bx - si.ax
+      diy = si.by - si.ay
+      rx = sj.ax - si.ax
+      ry = sj.ay - si.ay
+      len_i = ::Math.sqrt(dix * dix + diy * diy)
+      return false if len_i <= 1e-12
+      perp = (rx * diy - ry * dix).abs / len_i
+      return false if perp > 1e-6
+      inv_len_sq = 1.0 / (dix * dix + diy * diy)
+      t0 = (rx * dix + ry * diy) * inv_len_sq
+      t1 = ((sj.bx - si.ax) * dix + (sj.by - si.ay) * diy) * inv_len_sq
+      lo = t0 < t1 ? t0 : t1
+      hi = t0 > t1 ? t0 : t1
+      if adjacent
+        ({hi, 1.0}.min - {lo, 0.0}.max) > 1e-6
+      else
+        hi >= -eps && lo <= 1.0 + eps
+      end
+    end
+
+    private def add_split(splits : Array(Float64), value : Float64, eps : Float64) : Nil
+      splits << value if value > eps && value < 1.0 - eps
+    end
+
+    private def split_edge_pair(si : RawEdge, sj : RawEdge, first : Array(Float64), second : Array(Float64)) : Nil
+      eps = 1e-7
+      dix = si.bx - si.ax
+      diy = si.by - si.ay
+      len_i_sq = dix * dix + diy * diy
+      len_i = ::Math.sqrt(len_i_sq)
+      djx = sj.bx - sj.ax
+      djy = sj.by - sj.ay
+      denom = dix * djy - diy * djx
+      rx = sj.ax - si.ax
+      ry = sj.ay - si.ay
+
+      if denom.abs > 1e-12
+        t = (rx * djy - ry * djx) / denom
+        u = (rx * diy - ry * dix) / denom
+        if on_segment?(t, eps) && on_segment?(u, eps)
+          tc = t.clamp(0.0, 1.0)
+          uc = u.clamp(0.0, 1.0)
+          add_split(first, tc, eps)
+          add_split(second, uc, eps)
+        end
+      elsif len_i > 1e-12
+        perp = (rx * diy - ry * dix).abs / len_i
+        return if perp > 1e-6
+        t0 = (rx * dix + ry * diy) / len_i_sq
+        t1 = ((sj.bx - si.ax) * dix + (sj.by - si.ay) * diy) / len_i_sq
+        add_split(first, t0, eps)
+        add_split(first, t1, eps)
+        len_j_sq = djx * djx + djy * djy
+        if len_j_sq > 1e-18
+          u0 = ((si.ax - sj.ax) * djx + (si.ay - sj.ay) * djy) / len_j_sq
+          u1 = ((si.bx - sj.ax) * djx + (si.by - sj.ay) * djy) / len_j_sq
+          add_split(second, u0, eps)
+          add_split(second, u1, eps)
+        end
+      end
+    end
+
+    # Resolves overlapping and self-intersecting contours (common in variable fonts
+    # such as Apple SF Pro) under the non-zero winding rule into clean, simple,
+    # non-overlapping contours oriented with interior on the +cross (left in Y-down) side.
+    private def resolve_non_zero_contours(contours : Array(Array(Vector::Point))) : Array(Array(Vector::Point))
+      edges = collect_raw_edges(contours)
+      return [] of Array(Vector::Point) if edges.empty?
+
+      splits = Array(Array(Float64)).new(edges.size) { [0.0, 1.0] }
+      each_edge_pair(edges) do |i, j|
+        split_edge_pair(edges[i], edges[j], splits[i], splits[j])
+      end
+      vertices = [] of Vector::Point
+      unique_edges = split_edges(edges, splits, vertices)
+      directed = boundary_edges(unique_edges, contours)
+      trace_contours(directed, vertices)
+    end
+
+    private def split_edges(edges : Array(RawEdge), splits : Array(Array(Float64)), vertices : Array(Vector::Point)) : Array(UniqueSubEdge)
+      seen_undirected = Set(Tuple(Int32, Int32)).new
+      unique_edges = [] of UniqueSubEdge
+
+      edges.each_with_index do |seg, i|
+        ts = splits[i]
+        ts.sort!
+        dix = seg.bx - seg.ax
+        diy = seg.by - seg.ay
+        prev_t = ts[0]
+        (1...ts.size).each do |k|
+          t = ts[k]
+          next if t - prev_t <= 1e-7
+          u = intern_vertex(seg.ax + prev_t * dix, seg.ay + prev_t * diy, vertices)
+          v = intern_vertex(seg.ax + t * dix, seg.ay + t * diy, vertices)
+          prev_t = t
+          next if u == v
+          key = u < v ? {u, v} : {v, u}
+          next unless seen_undirected.add?(key)
+          pa = vertices[key[0]]
+          pb = vertices[key[1]]
+          ex = pb[0] - pa[0]
+          ey = pb[1] - pa[1]
+          elen = ::Math.sqrt(ex * ex + ey * ey)
+          next if elen <= 1e-8
+          unique_edges << UniqueSubEdge.new(key[0], key[1], pa[0], pa[1], pb[0], pb[1], ex / elen, ey / elen, elen)
+        end
+      end
+
+      # Classify every unique sub-edge by probing non-zero winding on both sides of its midpoint.
+      unique_edges
+    end
+
+    private def boundary_edges(unique_edges : Array(UniqueSubEdge), contours : Array(Array(Vector::Point))) : Array(Tuple(Int32, Int32))
+      directed = [] of Tuple(Int32, Int32)
+      unique_edges.each_with_index do |edge, edge_index|
+        min_clearance = Float64::INFINITY
+        unique_edges.each_with_index do |other, other_index|
+          next if other_index == edge_index
+          d = point_to_segment_distance(edge.mx, edge.my, other)
+          min_clearance = d if d < min_clearance
+        end
+        probe_eps = {1e-5, edge.length * 0.25, min_clearance * 0.25}.min.clamp(1e-9, 1e-5)
+        nx = -edge.dy
+        ny = edge.dx
+        in_pos = point_in_glyph?(edge.mx + nx * probe_eps, edge.my + ny * probe_eps, contours)
+        in_neg = point_in_glyph?(edge.mx - nx * probe_eps, edge.my - ny * probe_eps, contours)
+        if in_pos && !in_neg
+          directed << {edge.u, edge.v}
+        elsif !in_pos && in_neg
+          directed << {edge.v, edge.u}
+        end
+      end
+
+      directed
+    end
+
+    private def next_boundary_edge(candidates : Array(Int32), directed : Array(Tuple(Int32, Int32)), vertices : Array(Vector::Point), u : Int32, v : Int32) : Int32
+      return candidates.first if candidates.size == 1
+      two_pi = 2.0 * ::Math::PI
+      # At a pinch vertex, hug the glyph interior (+cross / left in Y-down).
+      pu = vertices[u]
+      pv = vertices[v]
+      in_ang = ::Math.atan2(pu[1] - pv[1], pu[0] - pv[0])
+      best_idx = candidates[0]
+      best_turn = Float64::INFINITY
+      candidates.each do |cidx|
+        pw = vertices[directed[cidx][1]]
+        out_ang = ::Math.atan2(pw[1] - pv[1], pw[0] - pv[0])
+        turn = in_ang - out_ang
+        while turn <= 0.0
+          turn += two_pi
+        end
+        while turn > two_pi
+          turn -= two_pi
+        end
+        if turn < best_turn
+          best_turn = turn
+          best_idx = cidx
+        end
+      end
+      best_idx
+    end
+
+    private def trace_contours(directed : Array(Tuple(Int32, Int32)), vertices : Array(Vector::Point)) : Array(Array(Vector::Point))
+      return [] of Array(Vector::Point) if directed.empty?
+
+      # Stitch directed boundary edges into simple closed contours.
+      outgoing = Hash(Int32, Array(Int32)).new { |adjacency, vertex| adjacency[vertex] = [] of Int32 }
+      directed.each_with_index { |edge, idx| outgoing[edge[0]] << idx }
+      used = Array(Bool).new(directed.size, false)
+      resolved = [] of Array(Vector::Point)
+
+      directed.size.times do |start_idx|
+        next if used[start_idx]
+        loop_pts = [] of Vector::Point
+        start_u = directed[start_idx][0]
+        curr_idx = start_idx
+        closed = false
+
+        while !used[curr_idx]
+          used[curr_idx] = true
+          u, v = directed[curr_idx]
+          loop_pts << vertices[u]
+          if v == start_u
+            closed = true
+            break
+          end
+
+          candidates = outgoing[v].select { |eidx| !used[eidx] }
+          break if candidates.empty?
+
+          curr_idx = next_boundary_edge(candidates, directed, vertices, u, v)
+        end
+
+        next unless closed && loop_pts.size >= 3
+        simplified = collapse_collinear(loop_pts)
+        resolved << simplified if simplified.size >= 3 && signed_area(simplified).abs > 1e-10
+      end
+
+      resolved
+    end
+
+    private def intern_vertex(x : Float64, y : Float64, vertices : Array(Vector::Point)) : Int32
+      tol = 1e-6
+      tol_sq = tol * tol
+      vertices.each_with_index do |point, idx|
+        dx = point[0] - x
+        next if dx.abs > tol
+        dy = point[1] - y
+        next if dy.abs > tol
+        return idx if dx * dx + dy * dy <= tol_sq
+      end
+      vertices << {x, y}
+      vertices.size - 1
+    end
+
+    private def point_to_segment_distance(px : Float64, py : Float64, seg : UniqueSubEdge) : Float64
+      rx = px - seg.ax
+      ry = py - seg.ay
+      t = ((rx * seg.dx + ry * seg.dy) / seg.length).clamp(0.0, 1.0)
+      qx = seg.ax + t * (seg.bx - seg.ax)
+      qy = seg.ay + t * (seg.by - seg.ay)
+      vx = px - qx
+      vy = py - qy
+      ::Math.sqrt(vx * vx + vy * vy)
+    end
+
+    private def collapse_collinear(points : Array(Vector::Point)) : Array(Vector::Point)
+      pts = points.dup
+      changed = true
+      while changed && pts.size >= 3
+        changed = false
+        next_pts = [] of Vector::Point
+        n = pts.size
+        n.times do |i|
+          a = pts[(i - 1 + n) % n]
+          b = pts[i]
+          c = pts[(i + 1) % n]
+          abx = b[0] - a[0]; aby = b[1] - a[1]
+          bcx = c[0] - b[0]; bcy = c[1] - b[1]
+          len_ab = ::Math.sqrt(abx * abx + aby * aby)
+          len_bc = ::Math.sqrt(bcx * bcx + bcy * bcy)
+          if len_ab <= 1e-9 || len_bc <= 1e-9
+            changed = true
+            next
+          end
+          cross = (abx * bcy - aby * bcx).abs
+          dot = abx * bcx + aby * bcy
+          if cross <= 1e-7 * len_ab * len_bc && dot > 0.0
+            changed = true
+            next
+          end
+          next_pts << b
+        end
+        pts = next_pts
+      end
+      pts
     end
 
     # Outer boundaries CW (positive area in Y-down), holes CCW (negative area).
@@ -566,6 +948,7 @@ module Garnet::Text
       @pixels = grown
       @atlas_width = new_w
       @atlas_height = new_h
+      @atlas_generation &+= 1
       @dirty = true
     end
   end

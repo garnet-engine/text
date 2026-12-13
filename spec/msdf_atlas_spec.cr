@@ -31,6 +31,34 @@ private class MsdfTestFont < Garnet::Text::Font
     when 4_u32
       # Smooth circle
       Garnet::Vector::Path.circle(0.5, -0.3, 0.35)
+    when 5_u32
+      # Overlapping positive contours (like variable-font "P" / "T" / "k"),
+      # where the second contour's first vertex starts inside the first contour.
+      Garnet::Vector::Path.build do |builder|
+        # Vertical stem [0.1, -0.7] .. [0.35, 0.1]
+        builder.rect(0.1, -0.7, 0.25, 0.8)
+        # Horizontal bar [0.2, -0.55] .. [0.85, -0.3] — starts at (0.2, -0.55) INSIDE the stem!
+        builder.rect(0.2, -0.55, 0.65, 0.25)
+      end
+    when 6_u32
+      # Single self-intersecting contour (like variable-font "e" / "a"):
+      # outer frame whose horizontal crossbar loops back across the left stem.
+      Garnet::Vector::Path.build do |builder|
+        builder.move_to(0.1, 0.1)
+        builder.line_to(0.1, -0.7)
+        builder.line_to(0.85, -0.7)
+        builder.line_to(0.85, -0.2)
+        # Crossbar extends left into the stem, loops up, then returns to form an upper counter.
+        builder.line_to(0.2, -0.2)
+        builder.line_to(0.2, -0.4)
+        builder.line_to(0.65, -0.4)
+        builder.line_to(0.65, -0.55)
+        builder.line_to(0.3, -0.55)
+        builder.line_to(0.3, -0.1)
+        builder.line_to(0.85, -0.1)
+        builder.line_to(0.85, 0.1)
+        builder.close
+      end
     else
       # Whitespace / empty glyph
       Garnet::Vector::Path.build { }
@@ -159,5 +187,89 @@ describe Garnet::Text::MsdfAtlas do
     prim.each_draw { |item| collected << item }
     collected.size.should eq(1)
     collected.first.mesh.vertex_count.should eq(16)
+  end
+
+  it "resolves overlapping and self-intersecting variable-font contours without MSDF artifacts" do
+    font = MsdfTestFont.new
+    atlas = Garnet::Text::MsdfAtlas.new(font, glyph_size: 48, px_range: 4_f32, atlas_width: 256, atlas_height: 256)
+
+    overlap = atlas.glyph(5_u32) || raise "expected overlapping glyph metric"
+    self_x = atlas.glyph(6_u32) || raise "expected self-intersecting glyph metric"
+    img = atlas.image
+
+    # Helper: convert glyph-em coordinate (gx, gy) into atlas pixel coordinate.
+    sample_em = ->(metric : Garnet::Text::MsdfAtlas::GlyphMetric, gx : Float64, gy : Float64) do
+      u = (gx - metric.plane_left) / (metric.plane_right - metric.plane_left)
+      v = (gy - metric.plane_top) / (metric.plane_bottom - metric.plane_top)
+      px = (metric.x + (u * metric.width).floor.to_i).clamp(metric.x, metric.x + metric.width - 1)
+      py = (metric.y + (v * metric.height).floor.to_i).clamp(metric.y, metric.y + metric.height - 1)
+      r, g, b, a = sample_atlas(img, px, py)
+      {median_u8(r, g, b), a}
+    end
+
+    # Glyph 5 (overlapping stem + bar):
+    # - Inside overlap intersection (0.27, -0.42): solid INSIDE (no buried seam!)
+    med, a = sample_em.call(overlap, 0.27, -0.42)
+    med.should be > 190
+    a.should be > 190
+
+    # - Inside non-overlapping stem bottom (0.22, -0.05): solid INSIDE
+    med, a = sample_em.call(overlap, 0.22, -0.05)
+    med.should be > 190
+    a.should be > 190
+
+    # - Inside non-overlapping horizontal bar right (0.65, -0.42): solid INSIDE (must NOT invert!)
+    med, a = sample_em.call(overlap, 0.65, -0.42)
+    med.should be > 190
+    a.should be > 190
+
+    # - Exterior bottom-right (0.65, -0.05): solid OUTSIDE (no stray white triangle!)
+    med, a = sample_em.call(overlap, 0.65, -0.05)
+    med.should be < 70
+    a.should be < 70
+
+    # - Exterior top-right (0.65, -0.65): solid OUTSIDE
+    med, a = sample_em.call(overlap, 0.65, -0.65)
+    med.should be < 70
+    a.should be < 70
+
+    # Glyph 6 (single self-intersecting contour):
+    # - Inside overlap where crossbar crosses left stem (0.25, -0.30): solid INSIDE
+    med, a = sample_em.call(self_x, 0.25, -0.30)
+    med.should be > 190
+    a.should be > 190
+
+    # - Inside upper counter hole (0.48, -0.48): solid OUTSIDE
+    med, a = sample_em.call(self_x, 0.48, -0.48)
+    med.should be < 80
+    a.should be < 80
+
+    # - Inside lower cutout (0.60, -0.15): solid OUTSIDE
+    med, a = sample_em.call(self_x, 0.60, -0.15)
+    med.should be < 80
+    a.should be < 80
+
+    # - Inside bottom bar (0.55, 0.0): solid INSIDE
+    med, a = sample_em.call(self_x, 0.55, 0.0)
+    med.should be > 190
+    a.should be > 190
+  end
+
+  it "reuses a single persistent StreamingTexture and caches MsdfRunPrimitive meshes across draws" do
+    font = MsdfTestFont.new
+    atlas = Garnet::Text::MsdfAtlas.new(font, glyph_size: 24, px_range: 4_f32, atlas_width: 256, atlas_height: 256)
+
+    atlas.glyph(1_u32)
+    tex1 = atlas.texture
+    atlas.glyph(2_u32)
+    tex2 = atlas.texture
+    tex2.resource.should be(tex1.resource)
+
+    run = font.shape("S O", 24_f32)
+    prim = run.msdf_primitive(atlas, Garnet::Color::WHITE)
+    draws = [] of Garnet::Graphics::Draw
+    2.times { prim.each_draw { |draw| draws << draw } }
+    draws.size.should eq(2)
+    draws[1].mesh.positions.should be(draws[0].mesh.positions)
   end
 end
